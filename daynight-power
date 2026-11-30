@@ -1,0 +1,136 @@
+#!/bin/bash
+# Installed as a root-owned LaunchDaemon. The menu bar app only writes the schedule.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+CONFIG=/Library/Preferences/local.daynight.schedule
+BACKUP_OWNER=local.daynight.backup
+
+valid_minute() {
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( $1 < 1440 ))
+}
+
+valid_schedule() {
+  valid_minute "$1" && valid_minute "$2" && [[ "$1" != "$2" ]]
+}
+
+if [[ ${1:-} == --set ]]; then
+  if (( EUID != 0 || $# != 3 )) || ! valid_schedule "$2" "$3"; then
+    echo "Invalid schedule or missing administrator authorization." >&2
+    exit 1
+  fi
+  set -e
+  temporary=$(mktemp "${CONFIG}.XXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  printf '%s %s\n' "$2" "$3" > "$temporary"
+  chown root:wheel "$temporary"
+  chmod 644 "$temporary"
+  mv -f "$temporary" "$CONFIG"
+  exit
+fi
+
+if (( EUID != 0 || $# != 0 )); then
+  exit 1
+fi
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+read_schedule() {
+  local start end extra
+  if [[ -r "$CONFIG" ]] && read -r start end extra < "$CONFIG" &&
+     [[ -z "$extra" ]] && valid_schedule "$start" "$end"; then
+    DAY_START=$start
+    DAY_END=$end
+  else
+    DAY_START=470
+    DAY_END=1380
+  fi
+}
+
+clock_time() { printf '%02d:%02d:00' "$(($1 / 60))" "$(($1 % 60))"; }
+
+lid_closed() {
+  ioreg -r -k AppleClamshellState -d 4 2>/dev/null | grep -q '"AppleClamshellState" = Yes'
+}
+
+update_backup_wake() {
+  local backup_time existing
+  # Keep the backup inside the scheduled keep-awake period.
+  if (( duration > 10 )); then
+    backup_time="$(date '+%m/%d/%y') $(clock_time "$(((DAY_START + 10) % 1440))")"
+    if [[ ${backup_time#* } < "$clock" || ${backup_time#* } == "$clock" ]]; then
+      backup_time="$(date -v+1d '+%m/%d/%y') ${backup_time#* }"
+    fi
+  else
+    backup_time=
+  fi
+  while IFS= read -r existing; do
+    if [[ "$existing" == "$backup_time" ]]; then
+      backup_time=
+    else
+      pmset schedule cancel wake "$existing" "$BACKUP_OWNER" || return 1
+    fi
+  done < <(pmset -g sched | awk -v owner="'$BACKUP_OWNER'" '$2 == "wake" && $NF == owner {print $4, $5}')
+  [[ -z "$backup_time" ]] || pmset schedule wake "$backup_time" "$BACKUP_OWNER"
+}
+
+applied_schedule=
+backup_day=
+slept_boundary=
+log "daemon started (pid $$)"
+
+while :; do
+  read_schedule
+  read -r today clock <<< "$(date '+%Y-%m-%d %H:%M:%S')"
+  hour=${clock%%:*}
+  minute=${clock#*:}
+  mins=$((10#$hour * 60 + 10#${minute%%:*}))
+  duration=$(((DAY_END - DAY_START + 1440) % 1440))
+  since_start=$(((mins - DAY_START + 1440) % 1440))
+  since_end=$(((mins - DAY_END + 1440) % 1440))
+  schedule="$DAY_START $DAY_END"
+  if [[ "$schedule" != "$applied_schedule" ]]; then
+    wake_offset=5
+    if (( duration <= 5 )); then wake_offset=0; fi
+    if pmset repeat wakeorpoweron MTWRFSU "$(clock_time "$(((DAY_START + wake_offset) % 1440))")"; then
+      applied_schedule=$schedule
+      backup_day=
+    else
+      log "could not update repeating wake"
+    fi
+  fi
+  # Refresh after midnight and after the nightly transition. This also repairs a
+  # missed transition when the Mac is already asleep at the scheduled end.
+  if [[ "$backup_day" != "$today" ]] || (( since_end < 5 )); then
+    if update_backup_wake; then
+      backup_day=$today
+    else
+      log "could not update backup wake"
+    fi
+  fi
+
+  desired=0
+  if (( since_start < duration )); then desired=1; fi
+  current=$(pmset -g | awk '$1 == "SleepDisabled" {print $2; exit}')
+  if [[ "$current" != "$desired" ]]; then
+    if pmset -a disablesleep "$desired"; then
+      log "disablesleep=$desired"
+    else
+      log "could not set disablesleep=$desired"
+      sleep 10
+      continue
+    fi
+  fi
+
+  if (( desired == 0 && since_end < 5 )) && lid_closed; then
+    boundary="$today $DAY_END"
+    if (( mins < DAY_END )); then
+      boundary="$(date -v-1d '+%Y-%m-%d') $DAY_END"
+    fi
+    if [[ "$slept_boundary" != "$boundary" ]] && pmset sleepnow; then
+      slept_boundary=$boundary
+      log "forced sleep (lid closed)"
+    fi
+  fi
+  sleep 10
+done
